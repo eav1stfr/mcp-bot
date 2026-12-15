@@ -1,0 +1,90 @@
+import logging
+
+from aiogram import Router
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import ErrorEvent, Message
+from fastapi import HTTPException
+from sqlmodel import Session
+from starlette.concurrency import run_in_threadpool
+
+from app.actions.service import Service as ActionsService
+from app.bot.constants import COMMANDS, BotErrorMessage
+from app.bot.utils import (
+    format_actions,
+    format_movies,
+    format_places,
+    format_wishlist,
+)
+from app.movies.service import Service as MoviesService
+from app.places.service import Service as PlacesService
+from app.users.constants import Person
+from app.users.models import User
+from app.wishlists.service import Service as WishlistsService
+
+_logger = logging.getLogger(__name__)
+
+handlers_router = Router(name="commands")
+
+# Every handler gets `actor` and `session` from the webhook route through
+# dp.feed_update. Services are sync, so they run in the threadpool.
+
+
+@handlers_router.message(CommandStart())
+async def start(message: Message, actor: User) -> None:
+    commands = "\n".join(f"/{name} - {text}" for name, text in COMMANDS.items())
+    await message.answer(f"Hi, {actor.name}!\n\n{commands}")
+
+
+@handlers_router.message(Command("wishlist"))
+async def wishlist(
+    message: Message, command: CommandObject, actor: User, session: Session
+) -> None:
+    """`/wishlist` is mine, `/wishlist partner` is theirs"""
+    arg = (command.args or "").strip().lower()
+    person = Person.PARTNER if arg == Person.PARTNER else Person.ME
+    result = await run_in_threadpool(
+        WishlistsService(session).get_wishlist, actor, person
+    )
+    await message.answer(format_wishlist(result))
+
+
+@handlers_router.message(Command("movies"))
+async def movies(message: Message, session: Session) -> None:
+    result = await run_in_threadpool(MoviesService(session).list_movies, None)
+    await message.answer(format_movies(result))
+
+
+@handlers_router.message(Command("places"))
+async def places(message: Message, session: Session) -> None:
+    result = await run_in_threadpool(PlacesService(session).list_places, None)
+    await message.answer(format_places(result))
+
+
+@handlers_router.message(Command("actions"))
+async def actions(message: Message, session: Session) -> None:
+    result = await run_in_threadpool(
+        ActionsService(session).list_actions, None, None, None
+    )
+    await message.answer(format_actions(result))
+
+
+@handlers_router.errors()
+async def on_error(event: ErrorEvent) -> None:
+    """Tell the user something failed instead of going silent.
+
+    Services raise HTTPException with a message meant for people, such as
+    "User has no partner linked"; anything else is a bug and gets a
+    generic reply.
+    """
+    error = event.exception
+    if isinstance(error, HTTPException):
+        text = str(error.detail)
+    else:
+        _logger.error(
+            "Update %s failed", event.update.update_id, exc_info=error
+        )
+        text = BotErrorMessage.UNEXPECTED
+
+    message = event.update.message
+    if message is not None:
+        await message.answer(text)

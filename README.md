@@ -2,13 +2,13 @@
 
 A private Telegram bot for two people (the owner and his girlfriend) to manage their shared lists: wishlists, movies, places and date ideas. You can use slash commands, or just talk to it in plain language. An LLM (Claude) works out what you want and calls the right operation.
 
-> **Status:** phase 1 (backend: FastAPI + Postgres + REST API) is done. Phase 2 (Telegram bot) and phase 3 (Claude agent) are not built yet; the sections about them describe the plan. Items marked *(proposed)* can still change.
+> **Status:** phase 1 (backend) is done. Phase 2 (Telegram bot) works locally behind a tunnel; the Vercel deploy is still to come. Phase 3 (the agent) isn't built yet; the sections about it describe the plan. Items marked *(proposed)* can still change.
 
 | Phase | Scope | State |
 |---|---|---|
 | 1. Backend | Scaffold, tables, services, REST API | ✅ done |
-| 2. Telegram bot | aiogram webhook, slash commands, bot tables (`chat_history`, `pending_confirmations`, `processed_updates`), Vercel deploy | planned |
-| 3. Agent | Claude tool-use loop over the phase 1 services, delete confirmations | planned |
+| 2. Telegram bot | aiogram webhook, slash commands, `processed_updates` dedupe, Vercel deploy | ✅ done locally (deploy pending) |
+| 3. Agent | Tool-use loop over the phase 1 services, `chat_history`, delete confirmations (`pending_confirmations`) | planned |
 
 ## Features
 
@@ -27,7 +27,7 @@ Example messages (phase 3):
 - *"what places haven't we visited yet?"*
 - *"we want to be outside and have no money, any ideas?"*
 
-For quick reads without the LLM there will be slash commands: `/wishlist`, `/movies`, `/places`, `/actions`.
+For quick reads without the LLM there are slash commands: `/wishlist` (`/wishlist partner` for the partner's), `/movies`, `/places`, `/actions`.
 
 Only the operations that are actually needed get built, not full CRUD for everything (see [Operations](#operations)).
 
@@ -140,7 +140,14 @@ actions                                  -- date ideas
 
 Postgres enums store the member names (`TO_WATCH`); the API speaks the values (`to_watch`).
 
-Coming with the bot in phase 2 *(proposed)*:
+Built in phase 2:
+
+```
+processed_updates                        -- webhook dedupe
+  update_id BIGINT PK, created_at        -- prune rows older than a few days (TODO)
+```
+
+Coming with the agent in phase 3 *(proposed)*:
 
 ```
 chat_history
@@ -148,9 +155,6 @@ chat_history
 
 pending_confirmations
   id, user_id, action TEXT, payload JSONB, expires_at
-
-processed_updates
-  update_id BIGINT PK, created_at   -- dedupe; prune rows older than a few days
 ```
 
 The two `users` rows are created with `scripts/seed_users.py`. There's no sign-up flow.
@@ -192,7 +196,7 @@ List filters combine with AND, and a filter left out matches everything. An acti
 
 Known caveat: Telegram IDs aren't secret, so don't serve `/api` publicly without revisiting auth. The current idea is to serve it only when `DEBUG` is on.
 
-`POST /telegram/webhook` arrives in phase 2.
+`POST /telegram/webhook` (outside `/api`, hidden from `/docs`) takes Telegram updates. It needs the `X-Telegram-Bot-Api-Secret-Token` header, answers 401 without it, and 200 to everything else.
 
 ### LLM tools *(proposed, phase 3)*
 
@@ -234,14 +238,18 @@ RUN_MIGRATIONS_UPON_LAUNCH=false  # keep off on Vercel
 #           PLACE_MIN_SCORE, PLACE_MAX_SCORE (changing these needs a new migration)
 ```
 
-Coming in phases 2 and 3 *(proposed)*:
+Telegram bot (required):
 
 ```
-TELEGRAM_BOT_TOKEN=
+TELEGRAM_BOT_TOKEN=             # from @BotFather
 TELEGRAM_WEBHOOK_SECRET=        # random string, also passed to setWebhook
+```
+
+Coming with the agent in phase 3 *(proposed)*:
+
+```
 ANTHROPIC_API_KEY=              # from Claude Console (separate from Pro subscription)
 LLM_MODEL=claude-haiku-5-5
-DEFAULT_TIMEZONE=Asia/Almaty
 ```
 
 There's no `ALLOWED_TELEGRAM_IDS` or `API_TOKEN`: the `users` table is the allowlist.
@@ -257,6 +265,15 @@ mise run migrate                              # alembic upgrade head
 uv run python -m scripts.seed_users \
     --user <telegram_id> <name> --user <telegram_id> <name>
 mise run dev                                  # http://localhost:8000/docs
+```
+
+To talk to the bot locally, expose the app with a tunnel and point Telegram at it (the tunnel URL changes on every restart, so set it again each time):
+
+```sh
+cloudflared tunnel --url http://localhost:8000      # brew install cloudflared
+uv run python -m scripts.set_webhook https://<tunnel host>
+uv run python -m scripts.set_webhook --info         # last delivery error, if any
+uv run python -m scripts.set_webhook --delete       # when you're done
 ```
 
 In `/docs`, send the `X-Telegram-User-Id` header with one of the seeded IDs.
@@ -279,6 +296,7 @@ app/
   config/
     base.py            CONFIG (pydantic-settings), fastapi_config
     places_config.py   per-feature settings (place score bounds)
+    bot_config.py      Telegram token and webhook secret
   common/              base classes only: Model, AbstractSchema,
                        ModelRepository, exceptions, get_session, time utils
   users/               each feature package has: models, constants,
@@ -286,15 +304,19 @@ app/
   movies/              dependencies (and utils where needed)
   places/
   actions/
+  bot/                 webhook route, its dependencies (secret check,
+                       sender lookup), aiogram dispatcher, command
+                       handlers, list formatting
 alembic/               env.py, versions/
 scripts/
   seed_users.py        create/update the two users and link them
   check_migrations.py  verify the migration chain is linear
+  set_webhook.py       point Telegram at a URL, set the command menu
 docker-compose.yml     local Postgres only
 mise.toml / pyproject.toml / uv.lock / alembic.ini / .env.example
 ```
 
-Phases 2 and 3 add `app/bot/` (dispatcher, middleware, commands, callbacks) and `app/agent/` (loop, tools, prompts), plus `scripts/set_webhook.py`. Vercel's entrypoint is decided in phase 2; check Vercel's current FastAPI docs then.
+The bot has no aiogram middleware: FastAPI dependencies on the webhook route check the secret and look up the sender, and `dp.feed_update(..., actor=..., session=...)` hands both to the handlers. Phase 3 adds `app/agent/` (loop, tools, prompts). Vercel's entrypoint is still to be decided; check Vercel's current FastAPI docs then.
 
 ## LLM cost estimate
 
