@@ -7,6 +7,8 @@ from fastapi import APIRouter, FastAPI
 
 from alembic import command
 from app.actions.router import actions_router
+from app.bot.client import bot
+from app.bot.router import telegram_router
 from app.config.base import CONFIG, fastapi_config
 from app.movies.router import movies_router
 from app.places.router import places_router
@@ -26,6 +28,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             _logger.error("Error running database migrations: %s", e)
             raise SystemError(f"Migrations failed: {e!s}") from e
     yield
+    await bot.session.close()
 
 
 app = FastAPI(**fastapi_config, lifespan=lifespan)
@@ -45,3 +48,4 @@ main_router.include_router(movies_router)
 main_router.include_router(places_router)
 main_router.include_router(actions_router)
 app.include_router(main_router)
+app.include_router(telegram_router)
