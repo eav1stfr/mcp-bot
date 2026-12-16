@@ -15,6 +15,14 @@ from app.places.router import places_router
 from app.users.router import users_router
 from app.wishlists.router import wishlists_router
 
+# Show the app's own INFO logs (agent calls, tool calls) next to uvicorn's;
+# the HTTP clients' per-request lines are noise
+logging.basicConfig(
+    level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
+)
+for noisy in ("httpx", "httpcore", "openai"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+
 _logger = logging.getLogger(__name__)
 
 

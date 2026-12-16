@@ -17,3 +17,8 @@ local.
 def get_local_now() -> datetime:
     """Local wall-clock time in Kazakhstan, naive"""
     return (datetime.now(UTC) + LOCAL_UTC_OFFSET).replace(tzinfo=None)
+
+
+def ensure_timezone_aware(dt: datetime) -> datetime:
+    """Treat a naive datetime as UTC, so it compares with get_now_utc()"""
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
