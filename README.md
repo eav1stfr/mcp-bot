@@ -8,7 +8,7 @@ A private Telegram bot for two people (the owner and his girlfriend) to manage t
 |---|---|---|
 | 1. Backend | Scaffold, tables, services, REST API | ✅ done |
 | 2. Telegram bot | aiogram webhook, slash commands, `processed_updates` dedupe | ✅ done |
-| 3. Agent | Tool-use loop over the phase 1 services, `chat_history`, delete confirmations (`pending_confirmations`) | ✅ done |
+| 3. Agent | Tool-use loop over the phase 1 services, `chat_history` | ✅ done |
 | 4. Deploy | Daily cleanup cron (built), Vercel + Neon (see [Deploying](#deploying-to-vercel)) | in progress |
 
 ## Features
@@ -57,7 +57,7 @@ Only the operations that are actually needed get built, not full CRUD for everyt
 - **No MCP in v1.** Later the same services could be exposed as a remote MCP server and added as a custom connector in an AI chat app.
 - **No auth tokens; the `users` table is the allowlist.** Only two people use the app. A REST request names its user with the `X-Telegram-User-Id` header, and an unknown ID gets 401. The bot checks the sender the same way and ignores everyone else without replying.
 - **Identity is relative.** Services take the acting user plus `me` / `partner`, never raw user IDs from input, so the REST API and the LLM tools mean the same thing. Each user record has a `partner_id`, so the app always knows who "me" and "partner" are.
-- **Destructive actions:** deletes made through the bot need explicit confirmation with Telegram inline buttons (see [Delete confirmations](#delete-confirmations)).
+- **Deletes happen right away**, without confirmation buttons (see [Deletes](#deletes)). The system prompt keeps them deliberate instead.
 
 ## Architecture
 
@@ -69,7 +69,6 @@ Vercel Function: FastAPI app
   ├─ POST /telegram/webhook ─► aiogram dispatcher
   │       ├─ allowlist check (users table)
   │       ├─ slash commands ───────────────┐
-  │       ├─ inline-button callbacks ──────┤
   │       └─ free text ─► agent loop ──────┤──► services ──► repositories ──► Postgres (Neon)
   │                         ▲   │          │
   │                         │   ▼          │
@@ -79,7 +78,7 @@ Vercel Function: FastAPI app
 
 ### Serverless constraints (Vercel)
 
-- **No long-lived process:** no polling, no in-process scheduler, no in-memory state. Chat history and pending confirmations are stored in Postgres.
+- **No long-lived process:** no polling, no in-process scheduler, no in-memory state. Chat history is stored in Postgres.
 - **Webhook handling:** process the update inside the request and **always return HTTP 200**, even after an internal error (a non-200 makes Telegram re-deliver the update). Deduplicate by `update_id` (table `processed_updates`).
 - Verify the `X-Telegram-Bot-Api-Secret-Token` header against `TELEGRAM_WEBHOOK_SECRET`, which is set via `setWebhook(secret_token=...)`.
 - Send `sendChatAction("typing")` before calling the LLM.
@@ -96,15 +95,15 @@ Vercel Function: FastAPI app
 4. Call the OpenAI Responses API with the history, the new message and the 18 tool definitions (`store=False`: nothing is kept on OpenAI's side; the encrypted reasoning is sent back within the turn).
 5. For each `function_call`, run the tool as the sender (resolving `me` / `partner`) and send back a `function_call_output` (compact JSON with item IDs). Errors go back as text starting with `Error:` instead of crashing the loop. Loop, up to `AGENT_MAX_ITERATIONS` (5) model calls.
 6. Once the response has no tool calls, send its text to Telegram and save the turn (user text and reply only, not the tool calls) to `chat_history`.
-7. Delete tools don't delete anything (see below).
+7. Delete tools delete right away (see below).
 
-### Delete confirmations
+### Deletes
 
-The model never deletes anything itself. A delete tool (`delete_movie` etc.) checks that the item exists and that the user may delete it, then stores a row in `pending_confirmations`: who it was proposed to, the action (`delete_movie`, ...), the target ID, a description such as *Delete the movie "Dune" and its ratings?*, and an expiry (`CONFIRMATION_TTL_MINUTES`, 30). After the reply, the bot sends that description with **Delete** and **Cancel** buttons, whose callback data is just the row's ID.
+Delete tools (`delete_movie` etc.) delete right away, through the same service methods as the REST API, so the permission checks are the same: only the owner can delete a wishlist item. Each returns `{"status":"deleted","title":...}`, so the reply can name what went.
 
-When a button is pressed, the callback handler loads the row. It shows "expired or isn't yours" if the row is gone, belongs to the other person, or is past its expiry. Otherwise it deletes the row, and on Delete calls the regular service delete. Then it edits the message so the buttons disappear and can't be pressed twice.
+There are no confirmation buttons, so the system prompt keeps deletes deliberate. The model calls a delete tool only when the user clearly asked to delete or remove something and exactly one item matches. If several match ("delete Dune" with two Dunes), it asks which one first. Deletes can't be undone.
 
-This keeps a misunderstood message ("delete Dune" when there are two) from destroying data: the user always sees what will go and has to press the button. The table is in Postgres because a serverless function keeps no memory between the message and the button press.
+(Until December 2026, deletes went through Delete/Cancel buttons and a `pending_confirmations` table; migration `94e0706e8adb` drops it.)
 
 ## Data model
 
@@ -162,12 +161,6 @@ Built in phase 3:
 chat_history                             -- context replayed to the model
   id, chat_id BIGINT (indexed), role ENUM('user','assistant'),
   content TEXT, created_at               -- deleted after 7 days by the cleanup cron
-
-pending_confirmations                    -- deletes awaiting a button press
-  id, user_id FK users (CASCADE),
-  action ENUM('delete_wishlist_item','delete_movie','delete_place','delete_action'),
-  target_id INT, description VARCHAR(300), expires_at, created_at
-                                         -- deleted once expired by the cleanup cron
 ```
 
 The two `users` rows are created with `scripts/seed_users.py`. There's no sign-up flow.
@@ -220,21 +213,21 @@ Known caveat: Telegram IDs aren't secret, so don't serve `/api` publicly without
 | Wishlist | `get_wishlist` | `person: me\|partner` |
 | | `add_wishlist_item` | `title`, `link?`, `price?`, `note?` (always the sender's own list) |
 | | `update_wishlist_item` | `item_id`, `title?`, `link?`, `price?`, `note?` |
-| | `delete_wishlist_item` | `item_id` (needs confirmation) |
+| | `delete_wishlist_item` | `item_id` (deletes right away) |
 | Movies | `list_movies` | `status?: to_watch\|watched\|all` (includes both ratings) |
 | | `add_movie` | `title`, `year?`, `note?` |
 | | `update_movie` | `movie_id`, `title?`, `status?`, `note?` |
-| | `delete_movie` | `movie_id` (needs confirmation) |
+| | `delete_movie` | `movie_id` (deletes right away) |
 | | `rate_movie` | `movie_id`, `score: 1-10`, `comment?` (sender's own rating) |
 | Places | `list_places` | `status?: want_to_visit\|visited\|all` (includes both reviews) |
 | | `add_place` | `title`, `location?`, `link?`, `note?` |
 | | `update_place` | `place_id`, `title?`, `location?`, `link?`, `status?`, `note?` |
-| | `delete_place` | `place_id` (needs confirmation) |
+| | `delete_place` | `place_id` (deletes right away) |
 | | `review_place` | `place_id`, `score: 1-10`, `feedback?` (sender's own review) |
 | Actions | `list_actions` | `status?: todo\|done\|all`, `setting?: indoor\|outdoor`, `price?: cheap\|medium\|expensive` |
 | | `add_action` | `title`, `note?`, `setting?`, `price?` |
 | | `update_action` | `action_id`, `title?`, `note?`, `setting?`, `price?`, `status?` |
-| | `delete_action` | `action_id` (needs confirmation) |
+| | `delete_action` | `action_id` (deletes right away) |
 
 Tool descriptions say when to use each tool (e.g. "use `list_movies` first to find a `movie_id` when the user names a movie"). Tools aren't `strict`: strict mode needs every field to be required, and update tools have to tell a missing field from `null` (which clears it). Picking *which* date idea fits ("anniversary", "cozy") is the LLM's job: it lists ideas filtered by setting and price, then chooses. Since `price` matches a single value, "medium or cheaper" means listing without `price` (or calling twice).
 
@@ -266,8 +259,7 @@ Agent (`app/config/agent_config.py`):
 OPENAI_API_KEY=                 # from platform.openai.com (separate from ChatGPT);
                                 # unset, free text fails but commands still work
 # Optional: LLM_MODEL (gpt-5.4-mini), LLM_REASONING_EFFORT (none|low|medium|high; low),
-#           AGENT_MAX_ITERATIONS (5), CHAT_HISTORY_LIMIT (20),
-#           CONFIRMATION_TTL_MINUTES (30)
+#           AGENT_MAX_ITERATIONS (5), CHAT_HISTORY_LIMIT (20)
 ```
 
 Cleanup cron (`app/config/cron_config.py`):
@@ -330,11 +322,10 @@ app/
   places/
   actions/
   bot/                 webhook route, its dependencies (secret check,
-                       sender lookup), aiogram dispatcher, command,
-                       free-text and button handlers, list formatting
+                       sender lookup), aiogram dispatcher, command
+                       and free-text handlers, list formatting
   agent/               agent loop (service), tool schemas and handlers,
-                       system prompt, chat_history and
-                       pending_confirmations models
+                       system prompt, chat_history model
   cron/                daily cleanup endpoint, its secret check,
                        service and response schema
   config/agent_config.py  OpenAI key, model, loop limits
@@ -357,7 +348,7 @@ Vercel has no always-on process, so instead of a background worker, Vercel itsel
 
 - `vercel.json` declares the schedule: `GET /cron/cleanup` at `0 22 * * *`, which is UTC, so 03:00 in Almaty. On the Hobby plan a cron runs at most once a day and fires sometime within that hour.
 - Vercel sends `Authorization: Bearer <CRON_SECRET>`; anything else gets 401.
-- In one transaction, the endpoint deletes `chat_history` older than `CHAT_HISTORY_RETENTION_DAYS`, `pending_confirmations` past their expiry, and `processed_updates` older than `PROCESSED_UPDATES_RETENTION_DAYS`. It returns and logs the counts.
+- In one transaction, the endpoint deletes `chat_history` older than `CHAT_HISTORY_RETENTION_DAYS` and `processed_updates` older than `PROCESSED_UPDATES_RETENTION_DAYS`. It returns and logs the counts.
 - Vercel doesn't retry a failed run and may occasionally skip or repeat one. Deleting "everything older than N days" gives the same result however often it runs, so the next night catches up.
 - Crons run only on the production deployment. Locally, call it yourself:
 

@@ -21,9 +21,6 @@ class AgentConfig(BaseSettings):
     CHAT_HISTORY_LIMIT: int = 20
     """Past messages of the chat sent with each new one"""
 
-    CONFIRMATION_TTL_MINUTES: int = 30
-    """How long a delete button stays valid"""
-
     model_config = SettingsConfigDict(
         extra="ignore",
         env_file=Path(__file__).parent.parent.parent / ".env",

@@ -2,13 +2,12 @@
 
 Tools act as the user who sent the message (`ToolContext.actor`), so
 "me" and "partner" mean the same thing here as in the REST API. Deletes
-never delete: they store a PendingConfirmation, and the bot shows buttons.
+take effect right away; the system prompt tells the model when to ask first.
 """
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from datetime import timedelta
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException
@@ -18,12 +17,6 @@ from sqlmodel import Session
 from app.actions.repository import ActionRepository
 from app.actions.schemas import ActionCreateRequest, ActionUpdateRequest
 from app.actions.service import Service as ActionsService
-from app.agent.constants import ConfirmAction
-from app.agent.models import PendingConfirmation
-from app.agent.repository import PendingConfirmationRepository
-from app.common.exceptions import Forbidden, NotFound
-from app.common.utils import get_now_utc
-from app.config.agent_config import config
 from app.movies.repository import MovieRepository
 from app.movies.schemas import (
     MovieCreateRequest,
@@ -40,7 +33,6 @@ from app.places.schemas import (
 from app.places.service import Service as PlacesService
 from app.users.constants import Person
 from app.users.models import User
-from app.wishlists.constants import WishlistErrorMessage
 from app.wishlists.repository import WishlistItemRepository
 from app.wishlists.schemas import (
     WishlistItemCreateRequest,
@@ -55,8 +47,6 @@ _logger = logging.getLogger(__name__)
 class ToolContext:
     session: Session
     actor: User
-    proposed: list[PendingConfirmation] = field(default_factory=list)
-    """Deletes proposed during this turn; the bot shows a button for each"""
 
 
 # Schema building blocks --------------------------------------------------
@@ -99,8 +89,8 @@ UPDATE_HINT = (
     "Send only the fields to change; null clears an optional field."
 )
 DELETE_HINT = (
-    "Doesn't delete yet: the user gets Delete/Cancel buttons and the "
-    "delete happens only if they press Delete. Tell them to confirm."
+    "Deletes right away and can't be undone. Only call it when the user "
+    "asked to delete this exact item."
 )
 ADD_HINT = (
     "Add right away with what the user gave: optional fields are left "
@@ -157,7 +147,7 @@ _SPECS: list[dict[str, Any]] = [
     {
         "name": "delete_wishlist_item",
         "description": (
-            "Ask to delete an item from the user's own wishlist. "
+            "Delete an item from the user's own wishlist. "
             + DELETE_HINT
         ),
         "parameters": _object(
@@ -208,7 +198,7 @@ _SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "delete_movie",
-        "description": "Ask to delete a movie and its ratings. " + DELETE_HINT,
+        "description": "Delete a movie and its ratings. " + DELETE_HINT,
         "parameters": _object({"movie_id": _id("movie")}, ("movie_id",)),
     },
     {
@@ -273,7 +263,7 @@ _SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "delete_place",
-        "description": "Ask to delete a place and its reviews. " + DELETE_HINT,
+        "description": "Delete a place and its reviews. " + DELETE_HINT,
         "parameters": _object({"place_id": _id("place")}, ("place_id",)),
     },
     {
@@ -341,7 +331,7 @@ _SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "delete_action",
-        "description": "Ask to delete a date idea. " + DELETE_HINT,
+        "description": "Delete a date idea. " + DELETE_HINT,
         "parameters": _object(
             {"action_id": _id("date idea")}, ("action_id",)
         ),
@@ -368,74 +358,43 @@ def _changes(args: dict[str, Any], id_key: str) -> dict[str, Any]:
     return {k: v for k, v in args.items() if k != id_key}
 
 
-def _propose(
-    ctx: ToolContext, action: ConfirmAction, target_id: int, description: str
-) -> dict[str, str]:
-    confirmation = PendingConfirmation(
-        user_id=ctx.actor.id,
-        action=action,
-        target_id=target_id,
-        description=description,
-        expires_at=get_now_utc()
-        + timedelta(minutes=config.CONFIRMATION_TTL_MINUTES),
-    )
-    ctx.proposed.append(
-        PendingConfirmationRepository(ctx.session).create(confirmation)
-    )
-    return {
-        "status": "awaiting_confirmation",
-        "detail": "Buttons are shown to the user; nothing is deleted yet.",
-    }
+def _deleted(title: str) -> dict[str, str]:
+    """What a delete tool returns, so the model can say what went"""
+    return {"status": "deleted", "title": title}
 
 
 def _delete_wishlist_item(ctx: ToolContext, args: dict[str, Any]) -> Any:
     item = WishlistItemRepository(ctx.session).get(args["item_id"])
-    if item is None:
-        raise NotFound(WishlistErrorMessage.ITEM_NOT_FOUND)
-    if item.owner_id != ctx.actor.id:
-        raise Forbidden(WishlistErrorMessage.NOT_OWNER)
-    return _propose(
-        ctx,
-        ConfirmAction.DELETE_WISHLIST_ITEM,
-        item.id,
-        f'Delete "{item.title}" from your wishlist?',
-    )
+    # The service checks that the item exists and is the actor's own
+    WishlistsService(ctx.session).delete_item(ctx.actor, args["item_id"])
+    return _deleted(item.title if item else "")
 
 
 def _delete_movie(ctx: ToolContext, args: dict[str, Any]) -> Any:
     movie = MovieRepository(ctx.session).get_or_404(
         args["movie_id"], "Movie not found"
     )
-    return _propose(
-        ctx,
-        ConfirmAction.DELETE_MOVIE,
-        movie.id,
-        f'Delete the movie "{movie.title}" and its ratings?',
-    )
+    title = movie.title
+    MoviesService(ctx.session).delete_movie(movie.id)
+    return _deleted(title)
 
 
 def _delete_place(ctx: ToolContext, args: dict[str, Any]) -> Any:
     place = PlaceRepository(ctx.session).get_or_404(
         args["place_id"], "Place not found"
     )
-    return _propose(
-        ctx,
-        ConfirmAction.DELETE_PLACE,
-        place.id,
-        f'Delete the place "{place.title}" and its reviews?',
-    )
+    title = place.title
+    PlacesService(ctx.session).delete_place(place.id)
+    return _deleted(title)
 
 
 def _delete_action(ctx: ToolContext, args: dict[str, Any]) -> Any:
     action = ActionRepository(ctx.session).get_or_404(
         args["action_id"], "Date idea not found"
     )
-    return _propose(
-        ctx,
-        ConfirmAction.DELETE_ACTION,
-        action.id,
-        f'Delete the date idea "{action.title}"?',
-    )
+    title = action.title
+    ActionsService(ctx.session).delete_action(action.id)
+    return _deleted(title)
 
 
 HANDLERS: dict[str, Handler] = {

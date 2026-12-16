@@ -5,7 +5,7 @@ from sqlalchemy import delete
 from sqlmodel import col, select
 
 from app.agent.constants import ChatRole
-from app.agent.models import ChatMessage, PendingConfirmation
+from app.agent.models import ChatMessage
 from app.common.repository import ModelRepository
 
 
@@ -40,14 +40,3 @@ class ChatMessageRepository(ModelRepository[ChatMessage]):
         )
         return self.session.exec(statement).rowcount
 
-
-class PendingConfirmationRepository(ModelRepository[PendingConfirmation]):
-    """Repository layer for deletes awaiting a button press"""
-    default_model = PendingConfirmation
-
-    def delete_expired(self, now: datetime) -> int:
-        """Delete rows whose buttons expired unpressed, without commit"""
-        statement = delete(PendingConfirmation).where(
-            col(PendingConfirmation.expires_at) < now
-        )
-        return self.session.exec(statement).rowcount
