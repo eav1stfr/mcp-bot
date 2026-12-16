@@ -4,7 +4,7 @@ WEBHOOK_PATH = "/telegram/webhook"
 
 SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"  # noqa: S105
 
-ALLOWED_UPDATES = ["message", "callback_query"]
+ALLOWED_UPDATES = ["message"]
 """Update types the webhook asks Telegram for; the rest aren't sent"""
 
 COMMANDS = {

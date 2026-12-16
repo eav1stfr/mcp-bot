@@ -2,10 +2,7 @@ from datetime import timedelta
 
 from sqlmodel import Session
 
-from app.agent.repository import (
-    ChatMessageRepository,
-    PendingConfirmationRepository,
-)
+from app.agent.repository import ChatMessageRepository
 from app.bot.repository import ProcessedUpdateRepository
 from app.common.utils import get_now_utc
 from app.config.cron_config import config
@@ -31,9 +28,6 @@ class Service:
             ).delete_older_than(
                 now - timedelta(days=config.CHAT_HISTORY_RETENTION_DAYS)
             ),
-            pending_confirmations=PendingConfirmationRepository(
-                self.session
-            ).delete_expired(now),
             processed_updates=ProcessedUpdateRepository(
                 self.session
             ).delete_older_than(

@@ -1,6 +1,5 @@
 import json
 import logging
-from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
@@ -8,22 +7,13 @@ from openai import OpenAI
 from openai.types.responses import Response, ResponseFunctionToolCall
 from sqlmodel import Session
 
-from app.actions.service import Service as ActionsService
-from app.agent.constants import AgentMessage, ConfirmAction
-from app.agent.models import PendingConfirmation
+from app.agent.constants import AgentMessage
 from app.agent.prompts import build_system_prompt
-from app.agent.repository import (
-    ChatMessageRepository,
-    PendingConfirmationRepository,
-)
+from app.agent.repository import ChatMessageRepository
 from app.agent.tools import TOOLS, ToolContext, run_tool
-from app.common.utils import ensure_timezone_aware, get_now_utc
 from app.config.agent_config import config
-from app.movies.service import Service as MoviesService
-from app.places.service import Service as PlacesService
 from app.users.models import User
 from app.users.repository import UserRepository
-from app.wishlists.service import Service as WishlistsService
 
 _logger = logging.getLogger(__name__)
 
@@ -42,23 +32,15 @@ def _client() -> OpenAI:
     return OpenAI(api_key=key.get_secret_value() if key else None)
 
 
-@dataclass
-class AgentReply:
-    text: str
-    confirmations: list[PendingConfirmation]
-    """Deletes to show buttons for, after the text"""
-
-
 class Service:
     """Turns a free-text message into tool calls and a reply"""
 
     def __init__(self, session: Session):
         self.session = session
         self.history_repo = ChatMessageRepository(session)
-        self.confirmation_repo = PendingConfirmationRepository(session)
         self.user_repo = UserRepository(session)
 
-    def reply(self, actor: User, chat_id: int, text: str) -> AgentReply:
+    def reply(self, actor: User, chat_id: int, text: str) -> str:
         """Run one turn: up to AGENT_MAX_ITERATIONS model calls.
 
         Sync on purpose (the services are), so the bot runs it in the
@@ -119,7 +101,7 @@ class Service:
                 )
 
         self.history_repo.add_turn(chat_id, text, reply_text)
-        return AgentReply(text=reply_text, confirmations=ctx.proposed)
+        return reply_text
 
     @staticmethod
     def _run_call(
@@ -158,39 +140,3 @@ class Service:
                 response.incomplete_details,
             )
         return response.output_text.strip() or AgentMessage.NO_ANSWER.value
-
-    def resolve_confirmation(
-        self, actor: User, confirmation_id: int, approve: bool
-    ) -> str:
-        """Carry out or drop a proposed delete; returns the text to show.
-
-        Only the user it was proposed to can press its buttons, and only
-        once: the row is deleted either way.
-        """
-        confirmation = self.confirmation_repo.get(confirmation_id)
-        if (
-            confirmation is None
-            or confirmation.user_id != actor.id
-            or ensure_timezone_aware(confirmation.expires_at) < get_now_utc()
-        ):
-            return AgentMessage.CONFIRMATION_GONE.value
-
-        description = confirmation.description
-        self.confirmation_repo.delete(confirmation.id)
-        if not approve:
-            return f"{description}\n{AgentMessage.CANCELLED}"
-
-        self._delete(actor, confirmation)
-        return f"{description}\nDeleted."
-
-    def _delete(self, actor: User, confirmation: PendingConfirmation) -> None:
-        target = confirmation.target_id
-        match confirmation.action:
-            case ConfirmAction.DELETE_WISHLIST_ITEM:
-                WishlistsService(self.session).delete_item(actor, target)
-            case ConfirmAction.DELETE_MOVIE:
-                MoviesService(self.session).delete_movie(target)
-            case ConfirmAction.DELETE_PLACE:
-                PlacesService(self.session).delete_place(target)
-            case ConfirmAction.DELETE_ACTION:
-                ActionsService(self.session).delete_action(target)
