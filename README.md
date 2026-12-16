@@ -1,14 +1,15 @@
 # Couple Bot
 
-A private Telegram bot for two people (the owner and his girlfriend) to manage their shared lists: wishlists, movies, places and date ideas. You can use slash commands, or just talk to it in plain language. An LLM (Claude) works out what you want and calls the right operation.
+A private Telegram bot for two people (the owner and his girlfriend) to manage their shared lists: wishlists, movies, places and date ideas. You can use slash commands, or just talk to it in plain language. An LLM (OpenAI, via the Responses API) works out what you want and calls the right operation.
 
-> **Status:** phase 1 (backend) is done. Phase 2 (Telegram bot) works locally behind a tunnel; the Vercel deploy is still to come. Phase 3 (the agent) isn't built yet; the sections about it describe the plan. Items marked *(proposed)* can still change.
+> **Status:** all three phases are built and merged, and the bot runs locally behind a tunnel. The Vercel deploy is still to come.
 
 | Phase | Scope | State |
 |---|---|---|
 | 1. Backend | Scaffold, tables, services, REST API | ✅ done |
-| 2. Telegram bot | aiogram webhook, slash commands, `processed_updates` dedupe, Vercel deploy | ✅ done locally (deploy pending) |
-| 3. Agent | Tool-use loop over the phase 1 services, `chat_history`, delete confirmations (`pending_confirmations`) | planned |
+| 2. Telegram bot | aiogram webhook, slash commands, `processed_updates` dedupe | ✅ done |
+| 3. Agent | Tool-use loop over the phase 1 services, `chat_history`, delete confirmations (`pending_confirmations`) | ✅ done |
+| 4. Deploy | Daily cleanup cron (built), Vercel + Neon (see [Deploying](#deploying-to-vercel)) | in progress |
 
 ## Features
 
@@ -19,7 +20,7 @@ A private Telegram bot for two people (the owner and his girlfriend) to manage t
 | **Places** | A shared list of places to visit. Once a place is visited, each person can give their own grade and optional short feedback. |
 | **Actions** | A shared list of **date ideas**: things to do together, optionally tagged indoor/outdoor and cheap/medium/expensive. An idea is just marked done; there's no assignee, due date or review. |
 
-Example messages (phase 3):
+Example messages:
 
 - *"what is her wishlist?"*
 - *"add Dune 2 to our movies"*
@@ -40,45 +41,45 @@ Only the operations that are actually needed get built, not full CRUD for everyt
 | Language | Python 3.12+ |
 | Tooling | uv (dependencies, `uv.lock`), mise (Python version, tasks), ruff (`select = ["ALL"]`) |
 | Backend | FastAPI, plain `def` routes |
-| Database | PostgreSQL 17: docker compose locally, Neon free tier in production *(proposed)* |
+| Database | PostgreSQL 17: docker compose locally, Neon free tier in production (planned) |
 | ORM | **Sync SQLModel** (SQLAlchemy 2.1) with the **psycopg 3** driver |
 | Migrations | Alembic, run by hand or in CI |
 | Telegram library | aiogram 3.x (phase 2; the FastAPI webhook endpoint passes each update into the aiogram dispatcher, and async handlers call the sync services through `run_in_threadpool`) |
 | Hosting | Vercel Hobby (free), FastAPI as a Vercel Function, bot in **webhook mode** (no long polling) |
-| LLM | Claude API, model `claude-haiku-5-5` *(proposed)*, via the official `anthropic` Python SDK behind a thin, swappable wrapper (phase 3) |
+| LLM | OpenAI Responses API, model `gpt-5.4-mini` with low reasoning effort by default, via the official `openai` Python SDK (`app/agent/service.py`) |
 
-**LLM billing:** a Claude Pro subscription does **not** include API access. API usage is billed separately through the Claude Console (pay-as-you-go). At this scale the cost is very low (see [Cost](#llm-cost-estimate)).
+**LLM billing:** a ChatGPT subscription does **not** include API access. API usage is billed separately on platform.openai.com (pay-as-you-go). At this scale the cost is very low (see [Cost](#llm-cost-estimate)).
 
 ## Key design decisions
 
 - **Layering:** router → service → repository → database. Business logic lives only in the services; REST routes, slash commands and LLM tool handlers are thin layers over them.
 - **Direct tool calling.** The bot defines the tools, the model picks one, and the bot runs it by calling the services directly, not over HTTP.
-- **No MCP in v1.** Later the same services could be exposed as a remote MCP server and added as a custom connector in the Claude app (that works with Pro).
-- **No auth tokens; the `users` table is the allowlist.** Only two people use the app. A REST request names its user with the `X-Telegram-User-Id` header, and an unknown ID gets 401. The bot will check the sender the same way, ignoring everyone else without a reply.
+- **No MCP in v1.** Later the same services could be exposed as a remote MCP server and added as a custom connector in an AI chat app.
+- **No auth tokens; the `users` table is the allowlist.** Only two people use the app. A REST request names its user with the `X-Telegram-User-Id` header, and an unknown ID gets 401. The bot checks the sender the same way and ignores everyone else without replying.
 - **Identity is relative.** Services take the acting user plus `me` / `partner`, never raw user IDs from input, so the REST API and the LLM tools mean the same thing. Each user record has a `partner_id`, so the app always knows who "me" and "partner" are.
-- **Destructive actions** (deletes) will need explicit confirmation through Telegram inline buttons when done through the bot.
+- **Destructive actions:** deletes made through the bot need explicit confirmation with Telegram inline buttons (see [Delete confirmations](#delete-confirmations)).
 
 ## Architecture
 
 ```
 Telegram (2 users)
-      │  HTTPS webhook (secret token header)             (phase 2)
+      │  HTTPS webhook (secret token header)
       ▼
 Vercel Function: FastAPI app
-  ├─ POST /telegram/webhook ─► aiogram dispatcher         (phase 2)
+  ├─ POST /telegram/webhook ─► aiogram dispatcher
   │       ├─ allowlist check (users table)
   │       ├─ slash commands ───────────────┐
   │       ├─ inline-button callbacks ──────┤
   │       └─ free text ─► agent loop ──────┤──► services ──► repositories ──► Postgres (Neon)
   │                         ▲   │          │
   │                         │   ▼          │
-  │                    Claude API (tools)  │              (phase 3)
-  └─ /api/* REST routes ───────────────────┘              (phase 1, done)
+  │                    OpenAI API (tools)  │
+  └─ /api/* REST routes ───────────────────┘
 ```
 
 ### Serverless constraints (Vercel)
 
-- **No long-lived process:** no polling, no in-process scheduler, no in-memory state. Chat history and pending confirmations will be stored in Postgres.
+- **No long-lived process:** no polling, no in-process scheduler, no in-memory state. Chat history and pending confirmations are stored in Postgres.
 - **Webhook handling:** process the update inside the request and **always return HTTP 200**, even after an internal error (a non-200 makes Telegram re-deliver the update). Deduplicate by `update_id` (table `processed_updates`).
 - Verify the `X-Telegram-Bot-Api-Secret-Token` header against `TELEGRAM_WEBHOOK_SECRET`, which is set via `setWebhook(secret_token=...)`.
 - Send `sendChatAction("typing")` before calling the LLM.
@@ -87,15 +88,23 @@ Vercel Function: FastAPI app
 - **Migrations** run locally or in CI against `DATABASE_URL`, not during the Vercel build or on startup (`RUN_MIGRATIONS_UPON_LAUNCH` is off by default).
 - Vercel Hobby is for non-commercial personal use only, which fits this project.
 
-### Request flow (free text, phase 3)
+### Request flow (free text)
 
-1. A Telegram update arrives. Check the secret header, dedupe `update_id`, and drop the update if `from_user.id` is not in `users`.
-2. Build the system prompt: sender's name, partner's name, current date (Asia/Almaty, UTC+5), and short rules (reply in the user's language, keep answers brief, confirm before deleting).
-3. Load the last ~10–20 messages of `chat_history` for this chat.
-4. Call Claude with the history, the new message and the tool definitions.
-5. If the response is `tool_use`, call the service as the sender (resolving `me` / `partner`), and send back a `tool_result` (compact JSON with item IDs). Errors go back as a `tool_result` with `is_error: true` instead of crashing the loop. Loop, up to 5 iterations.
-6. Once the response is plain text, send it to Telegram and save the turn to `chat_history`.
-7. Delete tools don't delete anything. They create a `pending_confirmation` and the bot shows inline buttons. The callback handler does the actual delete.
+1. A Telegram update arrives. Check the secret header, dedupe `update_id`, and drop the update if `from_user.id` is not in `users`. Any text that doesn't start with `/` goes to the agent.
+2. Send the "typing" chat action, then build the system prompt (`app/agent/prompts.py`): fixed rules first (reply in the user's language, keep answers short and plain, never guess list contents, call delete tools right away), then the sender's name, the partner's name and today's date (Almaty time). The rules come first and never change, so OpenAI's automatic prompt caching can reuse them.
+3. Load the last `CHAT_HISTORY_LIMIT` (20) messages of `chat_history` for this chat.
+4. Call the OpenAI Responses API with the history, the new message and the 18 tool definitions (`store=False`: nothing is kept on OpenAI's side; the encrypted reasoning is sent back within the turn).
+5. For each `function_call`, run the tool as the sender (resolving `me` / `partner`) and send back a `function_call_output` (compact JSON with item IDs). Errors go back as text starting with `Error:` instead of crashing the loop. Loop, up to `AGENT_MAX_ITERATIONS` (5) model calls.
+6. Once the response has no tool calls, send its text to Telegram and save the turn (user text and reply only, not the tool calls) to `chat_history`.
+7. Delete tools don't delete anything (see below).
+
+### Delete confirmations
+
+The model never deletes anything itself. A delete tool (`delete_movie` etc.) checks that the item exists and that the user may delete it, then stores a row in `pending_confirmations`: who it was proposed to, the action (`delete_movie`, ...), the target ID, a description such as *Delete the movie "Dune" and its ratings?*, and an expiry (`CONFIRMATION_TTL_MINUTES`, 30). After the reply, the bot sends that description with **Delete** and **Cancel** buttons, whose callback data is just the row's ID.
+
+When a button is pressed, the callback handler loads the row. It shows "expired or isn't yours" if the row is gone, belongs to the other person, or is past its expiry. Otherwise it deletes the row, and on Delete calls the regular service delete. Then it edits the message so the buttons disappear and can't be pressed twice.
+
+This keeps a misunderstood message ("delete Dune" when there are two) from destroying data: the user always sees what will go and has to press the button. The table is in Postgres because a serverless function keeps no memory between the message and the button press.
 
 ## Data model
 
@@ -144,17 +153,21 @@ Built in phase 2:
 
 ```
 processed_updates                        -- webhook dedupe
-  update_id BIGINT PK, created_at        -- prune rows older than a few days (TODO)
+  update_id BIGINT PK, created_at        -- deleted after 3 days by the cleanup cron
 ```
 
-Coming with the agent in phase 3 *(proposed)*:
+Built in phase 3:
 
 ```
-chat_history
-  id, chat_id BIGINT, role TEXT, content JSONB, created_at
+chat_history                             -- context replayed to the model
+  id, chat_id BIGINT (indexed), role ENUM('user','assistant'),
+  content TEXT, created_at               -- deleted after 7 days by the cleanup cron
 
-pending_confirmations
-  id, user_id, action TEXT, payload JSONB, expires_at
+pending_confirmations                    -- deletes awaiting a button press
+  id, user_id FK users (CASCADE),
+  action ENUM('delete_wishlist_item','delete_movie','delete_place','delete_action'),
+  target_id INT, description VARCHAR(300), expires_at, created_at
+                                         -- deleted once expired by the cleanup cron
 ```
 
 The two `users` rows are created with `scripts/seed_users.py`. There's no sign-up flow.
@@ -196,9 +209,11 @@ List filters combine with AND, and a filter left out matches everything. An acti
 
 Known caveat: Telegram IDs aren't secret, so don't serve `/api` publicly without revisiting auth. The current idea is to serve it only when `DEBUG` is on.
 
+`GET /cron/cleanup` (outside `/api`, hidden from `/docs`) is called once a day by Vercel's cron; see [Daily cleanup](#daily-cleanup-cron).
+
 `POST /telegram/webhook` (outside `/api`, hidden from `/docs`) takes Telegram updates. It needs the `X-Telegram-Bot-Api-Secret-Token` header, answers 401 without it, and 200 to everything else.
 
-### LLM tools *(proposed, phase 3)*
+### LLM tools (`app/agent/tools.py`)
 
 | Area | Tool | Params |
 |---|---|---|
@@ -221,7 +236,7 @@ Known caveat: Telegram IDs aren't secret, so don't serve `/api` publicly without
 | | `update_action` | `action_id`, `title?`, `note?`, `setting?`, `price?`, `status?` |
 | | `delete_action` | `action_id` (needs confirmation) |
 
-Tool descriptions should say when to use each tool (e.g. "use `list_movies` first to find the `movie_id` when the user refers to a movie by name"). Picking *which* date idea fits ("anniversary", "cozy") is the LLM's job: it lists ideas filtered by setting and price, then chooses. Since `price` matches a single value, "medium or cheaper" means listing without `price` (or calling twice).
+Tool descriptions say when to use each tool (e.g. "use `list_movies` first to find a `movie_id` when the user names a movie"). Tools aren't `strict`: strict mode needs every field to be required, and update tools have to tell a missing field from `null` (which clears it). Picking *which* date idea fits ("anniversary", "cozy") is the LLM's job: it lists ideas filtered by setting and price, then chooses. Since `price` matches a single value, "medium or cheaper" means listing without `price` (or calling twice).
 
 ## Configuration
 
@@ -245,11 +260,21 @@ TELEGRAM_BOT_TOKEN=             # from @BotFather
 TELEGRAM_WEBHOOK_SECRET=        # random string, also passed to setWebhook
 ```
 
-Coming with the agent in phase 3 *(proposed)*:
+Agent (`app/config/agent_config.py`):
 
 ```
-ANTHROPIC_API_KEY=              # from Claude Console (separate from Pro subscription)
-LLM_MODEL=claude-haiku-5-5
+OPENAI_API_KEY=                 # from platform.openai.com (separate from ChatGPT);
+                                # unset, free text fails but commands still work
+# Optional: LLM_MODEL (gpt-5.4-mini), LLM_REASONING_EFFORT (none|low|medium|high; low),
+#           AGENT_MAX_ITERATIONS (5), CHAT_HISTORY_LIMIT (20),
+#           CONFIRMATION_TTL_MINUTES (30)
+```
+
+Cleanup cron (`app/config/cron_config.py`):
+
+```
+CRON_SECRET=                    # required; `openssl rand -hex 32`
+# Optional: CHAT_HISTORY_RETENTION_DAYS (7), PROCESSED_UPDATES_RETENTION_DAYS (3)
 ```
 
 There's no `ALLOWED_TELEGRAM_IDS` or `API_TOKEN`: the `users` table is the allowlist.
@@ -305,9 +330,17 @@ app/
   places/
   actions/
   bot/                 webhook route, its dependencies (secret check,
-                       sender lookup), aiogram dispatcher, command
-                       handlers, list formatting
+                       sender lookup), aiogram dispatcher, command,
+                       free-text and button handlers, list formatting
+  agent/               agent loop (service), tool schemas and handlers,
+                       system prompt, chat_history and
+                       pending_confirmations models
+  cron/                daily cleanup endpoint, its secret check,
+                       service and response schema
+  config/agent_config.py  OpenAI key, model, loop limits
+  config/cron_config.py   cron secret, retention days
 alembic/               env.py, versions/
+vercel.json            daily cron schedule; skips non-production builds
 scripts/
   seed_users.py        create/update the two users and link them
   check_migrations.py  verify the migration chain is linear
@@ -316,16 +349,60 @@ docker-compose.yml     local Postgres only
 mise.toml / pyproject.toml / uv.lock / alembic.ini / .env.example
 ```
 
-The bot has no aiogram middleware: FastAPI dependencies on the webhook route check the secret and look up the sender, and `dp.feed_update(..., actor=..., session=...)` hands both to the handlers. Phase 3 adds `app/agent/` (loop, tools, prompts). Vercel's entrypoint is still to be decided; check Vercel's current FastAPI docs then.
+The bot has no aiogram middleware: FastAPI dependencies on the webhook route check the secret and look up the sender, and `dp.feed_update(..., actor=..., session=...)` hands both to the handlers. Vercel finds the app by itself: it looks for a top-level `app` in `app/main.py`.
+
+## Daily cleanup cron
+
+Vercel has no always-on process, so instead of a background worker, Vercel itself calls an endpoint once a day:
+
+- `vercel.json` declares the schedule: `GET /cron/cleanup` at `0 22 * * *`, which is UTC, so 03:00 in Almaty. On the Hobby plan a cron runs at most once a day and fires sometime within that hour.
+- Vercel sends `Authorization: Bearer <CRON_SECRET>`; anything else gets 401.
+- In one transaction, the endpoint deletes `chat_history` older than `CHAT_HISTORY_RETENTION_DAYS`, `pending_confirmations` past their expiry, and `processed_updates` older than `PROCESSED_UPDATES_RETENTION_DAYS`. It returns and logs the counts.
+- Vercel doesn't retry a failed run and may occasionally skip or repeat one. Deleting "everything older than N days" gives the same result however often it runs, so the next night catches up.
+- Crons run only on the production deployment. Locally, call it yourself:
+
+```sh
+curl -H "Authorization: Bearer $CRON_SECRET" http://localhost:8000/cron/cleanup
+```
+
+The path in `vercel.json` must match the route exactly (no trailing slash): Vercel's cron doesn't follow redirects.
+
+## Deploying to Vercel
+
+Vercel runs the FastAPI app as a serverless function: no server or Docker to manage, and nothing runs between requests. The database lives on Neon. Docker is only for the local Postgres.
+
+1. **Database (Neon).** Create a free project on neon.tech. Copy two connection strings from *Connect*: the **pooled** one (host contains `-pooler`) for the app, and the **direct** one for migrations. Then from your machine:
+
+   ```sh
+   DATABASE_URL='<direct string>' uv run alembic upgrade head
+   DATABASE_URL='<direct string>' uv run python -m scripts.seed_users \
+       --user <telegram_id> <name> --user <telegram_id> <name>
+   ```
+
+2. **Project (Vercel).** On vercel.com/new, import the GitHub repo. Vercel detects FastAPI from `pyproject.toml` and `app/main.py`; leave the build settings at their defaults.
+3. **Environment variables.** Under *Project → Settings → Environment Variables*, add these for **Production**:
+   `DATABASE_URL` (pooled string), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `CRON_SECRET`, `DEBUG=false`. Mark the secrets as sensitive. A deployment keeps the values it was built with, so after changing a variable, redeploy (*Deployments → ⋯ → Redeploy*).
+4. **Deploy (CD).** Importing the repo connects it to Vercel, and from then on every push or merge to `master` deploys to production by itself. Other branches don't build: `ignoreCommand` in `vercel.json` skips every non-production build, because previews would have no environment variables (and must never get the production database). There's no separate CI; run the checks from [Running locally](#running-locally) before merging. The production URL looks like `https://<project>-<account>.vercel.app`. Check `https://<url>/health`.
+5. **Webhook.** Point Telegram at production (this replaces the tunnel):
+
+   ```sh
+   uv run python -m scripts.set_webhook https://<project>-<account>.vercel.app
+   uv run python -m scripts.set_webhook --info
+   ```
+
+   This uses `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` from your local `.env`, so they must match the values on Vercel.
+6. **Cron.** After the first production deploy, the job shows under *Observability → Schedules → Cron Jobs*, with its logs. To try it right away: `curl -H "Authorization: Bearer <CRON_SECRET>" https://<url>/cron/cleanup`.
+
+Logs from the app (agent calls, tool calls, cleanup counts) are under *Logs* in the project. New migrations are applied by hand the same way as step 1, before merging code that needs them.
 
 ## LLM cost estimate
 
-Claude Haiku 5.5 costs $0.10 per million input tokens and $0.50 per million output tokens for prompts up to 100K tokens. A typical turn sends about 3–5K input tokens (system prompt + ~18 tool schemas + history) and may make 2–3 calls. That's roughly $0.001–0.002 per user message, so **about $1/month even with heavy use**. Prompt caching of the system prompt and tools can cut it further.
+A typical turn sends about 3–5K input tokens (system prompt + 18 tool schemas + history) and makes 1–3 calls; with a mini model that's a fraction of a cent per message, so a couple's use stays around a dollar a month. Check current `gpt-5.4-mini` prices on OpenAI's pricing page. The rules and tools come first and are the same every time, so most input tokens are billed at the cached rate after the first call (all calls share one `prompt_cache_key`). Every call logs its token counts (`in`, `cached`, `out`, `reasoning`) at INFO level, so real usage shows in the logs.
 
 ## Later / ideas
 
 - **Reminders & important dates.** On Vercel Hobby, cron jobs run at most once a day, so a daily digest is possible ("today: anniversary"). Exact-time reminders would need an external pinger (e.g. a free cron service hitting a protected endpoint) or a different host.
-- **MCP server:** expose the services as a remote MCP server and add it as a custom connector in the Claude app, so you can ask Claude itself "what's on her wishlist?" from a Pro subscription.
+- **MCP server:** expose the services as a remote MCP server and add it as a custom connector in an AI chat app, so you can ask "what's on her wishlist?" from there too.
 - Telegram Mini App for browsing lists visually.
 - Movie metadata (posters, year) from TMDB. Map links for places.
 - A "reserved" flag on wishlist items, hidden from the owner (surprise mode).

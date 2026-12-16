@@ -1,5 +1,7 @@
 from collections.abc import Sequence
+from datetime import datetime
 
+from sqlalchemy import delete
 from sqlmodel import col, select
 
 from app.agent.constants import ChatRole
@@ -31,7 +33,21 @@ class ChatMessageRepository(ModelRepository[ChatMessage]):
         )
         self.session.commit()
 
+    def delete_older_than(self, cutoff: datetime) -> int:
+        """Delete messages created before `cutoff`, without commit"""
+        statement = delete(ChatMessage).where(
+            col(ChatMessage.created_at) < cutoff
+        )
+        return self.session.exec(statement).rowcount
+
 
 class PendingConfirmationRepository(ModelRepository[PendingConfirmation]):
     """Repository layer for deletes awaiting a button press"""
     default_model = PendingConfirmation
+
+    def delete_expired(self, now: datetime) -> int:
+        """Delete rows whose buttons expired unpressed, without commit"""
+        statement = delete(PendingConfirmation).where(
+            col(PendingConfirmation.expires_at) < now
+        )
+        return self.session.exec(statement).rowcount

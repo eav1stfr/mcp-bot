@@ -10,6 +10,7 @@ from app.actions.router import actions_router
 from app.bot.client import bot
 from app.bot.router import telegram_router
 from app.config.base import CONFIG, fastapi_config
+from app.cron.router import cron_router
 from app.movies.router import movies_router
 from app.places.router import places_router
 from app.users.router import users_router
@@ -57,3 +58,4 @@ main_router.include_router(places_router)
 main_router.include_router(actions_router)
 app.include_router(main_router)
 app.include_router(telegram_router)
+app.include_router(cron_router)
