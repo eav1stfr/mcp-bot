@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.actions.service import Service as ActionsService
 from app.agent.service import Service as AgentService
-from app.bot.constants import COMMANDS, BotErrorMessage
+from app.bot.constants import COMMANDS, START_MESSAGE, BotErrorMessage
 from app.bot.utils import (
     format_actions,
     format_movies,
@@ -23,6 +23,7 @@ from app.movies.service import Service as MoviesService
 from app.places.service import Service as PlacesService
 from app.users.constants import Person
 from app.users.models import User
+from app.users.repository import UserRepository
 from app.wishlists.service import Service as WishlistsService
 
 _logger = logging.getLogger(__name__)
@@ -34,9 +35,20 @@ handlers_router = Router(name="commands")
 
 
 @handlers_router.message(CommandStart())
-async def start(message: Message, actor: User) -> None:
+async def start(message: Message, actor: User, session: Session) -> None:
+    partner = (
+        await run_in_threadpool(UserRepository(session).get, actor.partner_id)
+        if actor.partner_id
+        else None
+    )
     commands = "\n".join(f"/{name} - {text}" for name, text in COMMANDS.items())
-    await message.answer(f"Hi, {actor.name}!\n\n{commands}")
+    await message.answer(
+        START_MESSAGE.format(
+            name=actor.name,
+            partner=partner.name if partner else "your partner",
+            commands=commands,
+        )
+    )
 
 
 @handlers_router.message(Command("wishlist"))
