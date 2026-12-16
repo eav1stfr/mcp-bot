@@ -340,7 +340,7 @@ app/
   config/agent_config.py  OpenAI key, model, loop limits
   config/cron_config.py   cron secret, retention days
 alembic/               env.py, versions/
-vercel.json            daily cron schedule; skips non-production builds
+vercel.json            daily cron schedule
 scripts/
   seed_users.py        create/update the two users and link them
   check_migrations.py  verify the migration chain is linear
@@ -382,7 +382,7 @@ Vercel runs the FastAPI app as a serverless function: no server or Docker to man
 2. **Project (Vercel).** On vercel.com/new, import the GitHub repo. Vercel detects FastAPI from `pyproject.toml` and `app/main.py`; leave the build settings at their defaults.
 3. **Environment variables.** Under *Project → Settings → Environment Variables*, add these for **Production**:
    `DATABASE_URL` (pooled string), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `CRON_SECRET`, `DEBUG=false`. Mark the secrets as sensitive. A deployment keeps the values it was built with, so after changing a variable, redeploy (*Deployments → ⋯ → Redeploy*).
-4. **Deploy (CD).** Importing the repo connects it to Vercel, and from then on every push or merge to `master` deploys to production by itself. Other branches don't build: `ignoreCommand` in `vercel.json` skips every non-production build, because previews would have no environment variables (and must never get the production database). There's no separate CI; run the checks from [Running locally](#running-locally) before merging. The production URL looks like `https://<project>-<account>.vercel.app`. Check `https://<url>/health`.
+4. **Deploy (CD).** Importing the repo connects it to Vercel, and from then on every push or merge to `master` deploys to production by itself. Other branches get preview builds; set *Settings → Build and Deployment → Ignored Build Step* to **Only build production** to skip them. Previews have no environment variables (and must never get the production database), so they'd only fail anyway. Don't put an `ignoreCommand` in `vercel.json`: a `$VERCEL_ENV` check there canceled production builds too. There's no separate CI; run the checks from [Running locally](#running-locally) before merging. The production URL looks like `https://<project>-<account>.vercel.app`. Check `https://<url>/health`.
 5. **Webhook.** Point Telegram at production (this replaces the tunnel):
 
    ```sh
