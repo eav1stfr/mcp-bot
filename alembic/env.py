@@ -4,6 +4,7 @@ from sqlalchemy import engine_from_config, pool
 from sqlmodel import SQLModel
 
 import app.actions.models
+import app.agent.models
 import app.bot.models
 import app.movies.models
 import app.places.models
